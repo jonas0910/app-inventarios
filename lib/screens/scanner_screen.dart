@@ -1,0 +1,444 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import '../services/api_service.dart';
+import 'camera_scanner_screen.dart';
+
+class ScannerScreen extends StatefulWidget {
+  final int inventarioId;
+  const ScannerScreen({super.key, required this.inventarioId});
+
+  @override
+  State<ScannerScreen> createState() => _ScannerScreenState();
+}
+
+class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProviderStateMixin {
+  final _api = ApiService();
+  
+  // Datos del backend
+  Map<String, dynamic>? _inventario;
+  List<dynamic> _detalles = []; // Todos los detalles
+  
+  // Listas locales para la UI
+  List<dynamic> _pendientes = [];
+  List<dynamic> _escaneados = [];
+
+  final TextEditingController _manualController = TextEditingController();
+  bool _loading = true;
+  bool _enviando = false;
+  
+  late TabController _tabController;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 2, vsync: this);
+    _fetchDetalles();
+  }
+
+  Future<void> _fetchDetalles() async {
+    setState(() => _loading = true);
+    final data = await _api.getInventarioDetalle(widget.inventarioId);
+    
+    if (data != null) {
+      _inventario = data;
+      _detalles = data['detalles'] ?? [];
+      
+      _clasificarBienes();
+    }
+    
+    setState(() => _loading = false);
+  }
+
+  void _clasificarBienes() {
+    _pendientes.clear();
+    _escaneados.clear();
+    
+    for (var detalle in _detalles) {
+      // Backend puede devolver 'encontrado' como bool o int
+      bool encontrado = detalle['encontrado'] == 1 || detalle['encontrado'] == true;
+      if (encontrado) {
+        _escaneados.add(detalle);
+      } else {
+        _pendientes.add(detalle);
+      }
+    }
+  }
+
+  void _escanearCodigo(String codigo) {
+    if (codigo.isEmpty) return;
+
+    // Buscar en pendientes
+    final index = _pendientes.indexWhere((d) {
+      final activo = d['activo'];
+      if (activo != null) {
+        return activo['codigo_patrimonial'] == codigo || 
+               activo['codigo_interno'] == codigo || 
+               activo['codigo_sbn'] == codigo ||
+               activo['codigo_qr'] == codigo ||
+               activo['codigo_barras'] == codigo;
+      }
+      return d['codigo_escaneado'] == codigo;
+    });
+
+    if (index != -1) {
+      // Mover de pendientes a escaneados
+      setState(() {
+        final item = _pendientes.removeAt(index);
+        item['encontrado'] = true; // marca temporal local
+        item['codigo_escaneado_temporal'] = codigo; // Para saber qué enviar
+        _escaneados.insert(0, item);
+        _manualController.clear();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Activo $codigo encontrado!'), backgroundColor: Colors.green)
+      );
+    } else {
+      // Verificar si ya fue escaneado
+      final yaEscaneado = _escaneados.any((d) {
+        final activo = d['activo'];
+        if (activo != null) {
+          return activo['codigo_patrimonial'] == codigo || 
+                 activo['codigo_interno'] == codigo || 
+                 activo['codigo_sbn'] == codigo ||
+                 activo['codigo_qr'] == codigo ||
+                 activo['codigo_barras'] == codigo;
+        }
+        return d['codigo_escaneado'] == codigo;
+      });
+
+      if (yaEscaneado) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Este activo ya fue escaneado.'), backgroundColor: Colors.orange)
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Código $codigo no pertenece a este inventario.'), backgroundColor: Colors.red)
+        );
+      }
+    }
+  }
+
+  Future<void> _sincronizar() async {
+    // Buscar los que marcamos temporalmente pero aún no enviamos
+    final codigosAEnviar = _escaneados
+        .where((d) => d['codigo_escaneado_temporal'] != null)
+        .map<String>((d) => d['codigo_escaneado_temporal'].toString())
+        .toList();
+
+    if (codigosAEnviar.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No hay activos nuevos para sincronizar.'))
+      );
+      return;
+    }
+
+    setState(() => _enviando = true);
+
+    bool ok = await _api.sincronizarMasivo(
+      widget.inventarioId,
+      codigosAEnviar,
+      null, // lat
+      null, // lon
+    );
+
+    setState(() => _enviando = false);
+
+    if (ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('¡${codigosAEnviar.length} activos sincronizados!'),
+          backgroundColor: Colors.green,
+        ),
+      );
+      // Recargar desde backend para limpiar estados temporales
+      await _fetchDetalles();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Error al sincronizar con el servidor.'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+
+    return Scaffold(
+      backgroundColor: colorScheme.surface,
+      appBar: AppBar(
+        title: Text(_inventario != null ? _inventario!['codigo'] : 'Escaneo'),
+        bottom: TabBar(
+          controller: _tabController,
+          labelColor: Colors.white,
+          unselectedLabelColor: Colors.white70,
+          indicatorColor: colorScheme.secondary,
+          indicatorWeight: 4,
+          tabs: [
+            Tab(text: 'Pendientes (${_pendientes.length})'),
+            Tab(text: 'Escaneados (${_escaneados.length})'),
+          ],
+        ),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                // Panel de escaneo
+                Container(
+                  padding: const EdgeInsets.all(16),
+                  color: Colors.white,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _manualController,
+                          decoration: InputDecoration(
+                            hintText: 'Ingresar código...',
+                            prefixIcon: const Icon(Icons.keyboard),
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                          ),
+                          onSubmitted: (val) => _escanearCodigo(val.trim()),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        onPressed: () => _escanearCodigo(_manualController.text.trim()),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: colorScheme.primary,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.all(16),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        child: const Icon(Icons.send),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        onPressed: () async {
+                          final result = await Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const CameraScannerScreen()),
+                          );
+                          if (result != null && result is String) {
+                            _escanearCodigo(result);
+                          }
+                        },
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: colorScheme.secondary,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.all(16),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        child: const Icon(Icons.camera_alt),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, thickness: 1),
+
+                // Listas
+                Expanded(
+                  child: TabBarView(
+                    controller: _tabController,
+                    children: [
+                      _buildList(_pendientes, false),
+                      _buildList(_escaneados, true),
+                    ],
+                  ),
+                ),
+
+                // Botón Sincronizar
+                SafeArea(
+                  child: Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      boxShadow: [
+                        BoxShadow(color: Colors.black.withOpacity(0.05), blurRadius: 4, offset: const Offset(0, -2))
+                      ],
+                    ),
+                    child: SizedBox(
+                      width: double.infinity,
+                      height: 50,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: colorScheme.secondary,
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        icon: _enviando
+                            ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))
+                            : const Icon(Icons.cloud_sync),
+                        label: Text(_enviando ? 'Sincronizando...' : 'Sincronizar Escaneados Recientes'),
+                        onPressed: _enviando ? null : _sincronizar,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+
+  Widget _buildList(List<dynamic> lista, bool isScanned) {
+    if (lista.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(isScanned ? Icons.check_circle_outline : Icons.inventory_2_outlined, size: 64, color: Colors.grey.shade400),
+            const SizedBox(height: 16),
+            Text(isScanned ? 'Aún no hay bienes escaneados' : 'No hay bienes pendientes', style: TextStyle(color: Colors.grey.shade600, fontSize: 16)),
+          ],
+        ),
+      );
+    }
+
+    return ListView.separated(
+      padding: const EdgeInsets.all(16),
+      itemCount: lista.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (context, i) {
+        final item = lista[i];
+        final activo = item['activo'] != null ? Map<String, dynamic>.from(item['activo']) : null;
+        final isTemp = item['codigo_escaneado_temporal'] != null;
+
+        return Card(
+          elevation: 1,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8),
+            side: isTemp ? const BorderSide(color: Colors.orange, width: 1) : BorderSide.none,
+          ),
+          child: InkWell(
+            onTap: () => _mostrarDetalles(activo),
+            borderRadius: BorderRadius.circular(8),
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: isScanned ? Colors.green.withOpacity(0.1) : Colors.orange.withOpacity(0.1),
+                child: Icon(
+                  isScanned ? Icons.check : Icons.hourglass_empty,
+                  color: isScanned ? Colors.green : Colors.orange,
+                ),
+              ),
+              title: Text(activo?['descripcion'] ?? 'Activo no disponible', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const SizedBox(height: 4),
+                  Text('Cod: ${activo?['codigo_patrimonial'] ?? activo?['codigo_interno'] ?? item['codigo_escaneado'] ?? 'S/C'}'),
+                  if (isTemp)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 4.0),
+                      child: Text('Pendiente de sincronizar', style: TextStyle(color: Colors.orange, fontSize: 12, fontWeight: FontWeight.bold)),
+                    )
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _mostrarDetalles(Map<String, dynamic>? activo) {
+    if (activo == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('La información detallada no está disponible para este activo.'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (context) {
+        return Padding(
+          padding: EdgeInsets.only(
+            top: 24.0, left: 24.0, right: 24.0,
+            bottom: MediaQuery.of(context).padding.bottom + 24.0,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 50,
+                  height: 5,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                activo['descripcion'] ?? 'Sin descripción',
+                style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 16),
+              const Divider(),
+              _buildDetailRow('Cód. Patrimonial', activo['codigo_patrimonial'] ?? 'N/A'),
+              _buildDetailRow('Cód. Interno', activo['codigo_interno'] ?? 'N/A'),
+              _buildDetailRow('Marca', activo['marca'] ?? 'N/A'),
+              _buildDetailRow('Modelo', activo['modelo'] ?? 'N/A'),
+              _buildDetailRow('Serie', activo['serie'] ?? 'N/A'),
+              _buildDetailRow('Estado Físico', activo['estado'] ?? 'N/A'),
+              if (activo['ubicacion'] != null)
+                _buildDetailRow('Ubicación', activo['ubicacion']['nombre'] ?? 'N/A'),
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                height: 48,
+                child: ElevatedButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cerrar'),
+                ),
+              )
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildDetailRow(String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6.0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 130,
+            child: Text(
+              label,
+              style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.grey),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(fontWeight: FontWeight.w500),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _manualController.dispose();
+    _tabController.dispose();
+    super.dispose();
+  }
+}
