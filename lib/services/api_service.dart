@@ -117,4 +117,39 @@ class ApiService {
     }
     return null;
   }
+
+  Future<Map<String, dynamic>?> buscarActivoPorCodigo(String codigo) async {
+    final prefs = await SharedPreferences.getInstance();
+    final token = prefs.getString('token') ?? '';
+
+    try {
+      final response = await http.get(
+        Uri.parse('$baseUrl/activos-fijos/activos?search=$codigo&per_page=1'),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $token',
+        }
+      );
+
+      if (response.statusCode == 200) {
+        final json = jsonDecode(response.body);
+        final List<dynamic> data = json['data']['data'] ?? [];
+        if (data.isNotEmpty) {
+          // Buscamos coincidencia exacta en los códigos
+          final activo = data.firstWhere((a) => 
+            a['codigo_patrimonial'] == codigo || 
+            a['codigo_interno'] == codigo || 
+            a['codigo_sbn'] == codigo ||
+            a['codigo_qr'] == codigo ||
+            a['codigo_barras'] == codigo,
+            orElse: () => null
+          );
+          return activo;
+        }
+      }
+    } catch (e) {
+      print('Error al buscar activo globalmente: $e');
+    }
+    return null;
+  }
 }

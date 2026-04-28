@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
 import 'camera_scanner_screen.dart';
 
@@ -44,9 +46,67 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
       _detalles = data['detalles'] ?? [];
       
       _clasificarBienes();
+      // Una vez clasificados los del servidor, cargamos los locales
+      await _loadSavedScans();
     }
     
     setState(() => _loading = false);
+  }
+
+  Future<void> _saveScansLocally() async {
+    final prefs = await SharedPreferences.getInstance();
+    // Guardamos solo los que tienen código temporal (no sincronizados)
+    final scans = _escaneados
+        .where((d) => d['codigo_escaneado_temporal'] != null)
+        .map((d) => jsonEncode(d))
+        .toList();
+    
+    await prefs.setStringList('scanned_items_${widget.inventarioId}', scans);
+  }
+
+  Future<void> _loadSavedScans() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedScans = prefs.getStringList('scanned_items_${widget.inventarioId}');
+    
+    if (savedScans != null && savedScans.isNotEmpty) {
+      for (var scanJson in savedScans) {
+        try {
+          final scan = jsonDecode(scanJson);
+          final codigo = scan['codigo_escaneado_temporal'];
+          
+          // Evitar duplicados si el servidor ya lo tiene (aunque no debería estar en la lista local si ya se sincronizó)
+          bool yaExiste = _escaneados.any((d) => 
+            d['codigo_escaneado_temporal'] == codigo || 
+            (d['activo'] != null && d['activo']['codigo_patrimonial'] == codigo)
+          );
+
+          if (!yaExiste) {
+            // Si el código estaba en pendientes, lo movemos
+            final pendingIdx = _pendientes.indexWhere((d) {
+              final activo = d['activo'];
+              return activo != null && (
+                activo['codigo_patrimonial'] == codigo || 
+                activo['codigo_interno'] == codigo || 
+                activo['codigo_qr'] == codigo
+              );
+            });
+
+            if (pendingIdx != -1) {
+              final item = _pendientes.removeAt(pendingIdx);
+              item['encontrado'] = true;
+              item['codigo_escaneado_temporal'] = codigo;
+              _escaneados.insert(0, item);
+            } else {
+              // Si no estaba en pendientes (era global o sobrante), lo agregamos directo
+              _escaneados.insert(0, scan);
+            }
+          }
+        } catch (e) {
+          print('Error al cargar scan local: $e');
+        }
+      }
+      setState(() {});
+    }
   }
 
   void _clasificarBienes() {
@@ -64,10 +124,10 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
     }
   }
 
-  void _escanearCodigo(String codigo) {
+  Future<void> _escanearCodigo(String codigo) async {
     if (codigo.isEmpty) return;
 
-    // Buscar en pendientes
+    // 1. Buscar en pendientes (local)
     final index = _pendientes.indexWhere((d) {
       final activo = d['activo'];
       if (activo != null) {
@@ -81,41 +141,100 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
     });
 
     if (index != -1) {
-      // Mover de pendientes a escaneados
       setState(() {
         final item = _pendientes.removeAt(index);
-        item['encontrado'] = true; // marca temporal local
-        item['codigo_escaneado_temporal'] = codigo; // Para saber qué enviar
+        item['encontrado'] = true;
+        item['codigo_escaneado_temporal'] = codigo;
         _escaneados.insert(0, item);
         _manualController.clear();
       });
+      await _saveScansLocally();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Activo $codigo encontrado!'), backgroundColor: Colors.green)
       );
-    } else {
-      // Verificar si ya fue escaneado
-      final yaEscaneado = _escaneados.any((d) {
-        final activo = d['activo'];
-        if (activo != null) {
-          return activo['codigo_patrimonial'] == codigo || 
-                 activo['codigo_interno'] == codigo || 
-                 activo['codigo_sbn'] == codigo ||
-                 activo['codigo_qr'] == codigo ||
-                 activo['codigo_barras'] == codigo;
-        }
-        return d['codigo_escaneado'] == codigo;
-      });
+      return;
+    }
 
-      if (yaEscaneado) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Este activo ya fue escaneado.'), backgroundColor: Colors.orange)
-        );
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Código $codigo no pertenece a este inventario.'), backgroundColor: Colors.red)
-        );
+    // 2. Verificar si ya fue escaneado
+    final yaEscaneado = _escaneados.any((d) {
+      final activo = d['activo'];
+      if (activo != null) {
+        return activo['codigo_patrimonial'] == codigo || 
+               activo['codigo_interno'] == codigo || 
+               activo['codigo_sbn'] == codigo ||
+               activo['codigo_qr'] == codigo ||
+               activo['codigo_barras'] == codigo;
+      }
+      return d['codigo_escaneado'] == codigo || d['codigo_escaneado_temporal'] == codigo;
+    });
+
+    if (yaEscaneado) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Este activo ya fue escaneado.'), backgroundColor: Colors.orange)
+      );
+      return;
+    }
+
+    // 3. Buscar globalmente en el sistema
+    setState(() => _loading = true);
+    final activoGlobal = await _api.buscarActivoPorCodigo(codigo);
+    setState(() => _loading = false);
+
+    if (activoGlobal != null) {
+      // Encontrado en el sistema pero no en este inventario
+      bool? confirmar = await _mostrarDialogoConfirmacion(
+        'Activo Encontrado',
+        'El activo "${activoGlobal['descripcion']}" existe en el sistema pero no está asignado a este inventario. ¿Desea agregarlo?',
+      );
+
+      if (confirmar == true) {
+        setState(() {
+          _escaneados.insert(0, {
+            'inventario_id': widget.inventarioId,
+            'activo_id': activoGlobal['id'],
+            'activo': activoGlobal,
+            'encontrado': true,
+            'codigo_escaneado_temporal': codigo,
+          });
+          _manualController.clear();
+        });
+        await _saveScansLocally();
+      }
+    } else {
+      // No existe en el sistema
+      bool? confirmar = await _mostrarDialogoConfirmacion(
+        'Activo No Registrado',
+        'El código "$codigo" no existe en el sistema. ¿Desea agregarlo como un activo sobrante?',
+      );
+
+      if (confirmar == true) {
+        setState(() {
+          _escaneados.insert(0, {
+            'inventario_id': widget.inventarioId,
+            'activo_id': null,
+            'activo': {'descripcion': 'Activo no registrado (Sobrante)', 'codigo_patrimonial': codigo},
+            'encontrado': false,
+            'codigo_escaneado_temporal': codigo,
+          });
+          _manualController.clear();
+        });
+        await _saveScansLocally();
       }
     }
+  }
+
+  Future<bool?> _mostrarDialogoConfirmacion(String titulo, String mensaje) {
+    return showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(titulo),
+        content: Text(mensaje),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('CANCELAR')),
+          ElevatedButton(onPressed: () => Navigator.pop(context, true), child: const Text('AGREGAR')),
+        ],
+      ),
+    );
   }
 
   Future<void> _sincronizar() async {
@@ -150,6 +269,10 @@ class _ScannerScreenState extends State<ScannerScreen> with SingleTickerProvider
           backgroundColor: Colors.green,
         ),
       );
+      // Limpiar localmente tras éxito
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('scanned_items_${widget.inventarioId}');
+      
       // Recargar desde backend para limpiar estados temporales
       await _fetchDetalles();
     } else {
